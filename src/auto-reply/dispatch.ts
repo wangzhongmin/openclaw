@@ -54,6 +54,7 @@ export async function dispatchInboundMessageWithBufferedDispatcher(params: {
   });
 
   markDispatchIdle();
+  await dispatcher.waitForIdle();
   return result;
 }
 
