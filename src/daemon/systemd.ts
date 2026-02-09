@@ -219,6 +219,7 @@ export async function installSystemdService({
   workingDirectory,
   environment,
   description,
+  watchdog,
 }: {
   env: Record<string, string | undefined>;
   stdout: NodeJS.WritableStream;
@@ -226,6 +227,7 @@ export async function installSystemdService({
   workingDirectory?: string;
   environment?: Record<string, string | undefined>;
   description?: string;
+  watchdog?: boolean;
 }): Promise<{ unitPath: string }> {
   await assertSystemdAvailable();
 
@@ -242,10 +244,11 @@ export async function installSystemdService({
     programArguments,
     workingDirectory,
     environment,
+    watchdog,
   });
   await fs.writeFile(unitPath, unit, "utf8");
 
-  const serviceName = resolveGatewaySystemdServiceName(env.OPENCLAW_PROFILE);
+  const serviceName = resolveSystemdServiceName(env);
   const unitName = `${serviceName}.service`;
   const reload = await execSystemctl(["--user", "daemon-reload"]);
   if (reload.code !== 0) {
@@ -276,11 +279,11 @@ export async function uninstallSystemdService({
   stdout: NodeJS.WritableStream;
 }): Promise<void> {
   await assertSystemdAvailable();
-  const serviceName = resolveGatewaySystemdServiceName(env.OPENCLAW_PROFILE);
+  const serviceName = resolveSystemdServiceName(env);
   const unitName = `${serviceName}.service`;
   await execSystemctl(["--user", "disable", "--now", unitName]);
 
-  const unitPath = resolveSystemdUnitPath(env);
+  const unitPath = resolveSystemdUnitPathForName(env, serviceName);
   try {
     await fs.unlink(unitPath);
     stdout.write(`${formatLine("Removed systemd service", unitPath)}\n`);
