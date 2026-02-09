@@ -21,6 +21,7 @@ public actor GatewayNodeSession {
     private var activeURL: URL?
     private var activeToken: String?
     private var activePassword: String?
+    private var activeConnectOptions: GatewayConnectOptions?
     private var connectOptions: GatewayConnectOptions?
     private var onConnected: (@Sendable () async -> Void)?
     private var onDisconnected: (@Sendable (String) async -> Void)?
@@ -116,7 +117,8 @@ public actor GatewayNodeSession {
         let shouldReconnect = self.activeURL != url ||
             self.activeToken != token ||
             self.activePassword != password ||
-            self.channel == nil
+            self.channel == nil ||
+            !Self.equivalentConnectOptions(self.activeConnectOptions, connectOptions)
 
         self.connectOptions = connectOptions
         self.onConnected = onConnected
@@ -144,6 +146,7 @@ public actor GatewayNodeSession {
             self.activeURL = url
             self.activeToken = token
             self.activePassword = password
+            self.activeConnectOptions = connectOptions
         }
 
         guard let channel = self.channel else {
@@ -168,6 +171,7 @@ public actor GatewayNodeSession {
         self.activeURL = nil
         self.activeToken = nil
         self.activePassword = nil
+        self.activeConnectOptions = nil
         self.resetConnectionState()
     }
 
@@ -247,6 +251,19 @@ public actor GatewayNodeSession {
                 waiter.resume(returning: false)
             }
         }
+    }
+
+    private static func equivalentConnectOptions(_ a: GatewayConnectOptions?, _ b: GatewayConnectOptions) -> Bool {
+        guard let a else { return false }
+        if a.role != b.role { return false }
+        if a.clientId != b.clientId { return false }
+        if a.clientMode != b.clientMode { return false }
+        // Treat these as sets; ordering isn't meaningful for auth decisions.
+        if a.scopes.sorted() != b.scopes.sorted() { return false }
+        if a.caps.sorted() != b.caps.sorted() { return false }
+        if a.commands.sorted() != b.commands.sorted() { return false }
+        if a.permissions != b.permissions { return false }
+        return true
     }
 
     private func markSnapshotReceived() {

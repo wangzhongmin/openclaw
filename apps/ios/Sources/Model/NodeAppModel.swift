@@ -19,6 +19,8 @@ final class NodeAppModel {
     let camera = CameraController()
     private let screenRecorder = ScreenRecordService()
     var gatewayStatusText: String = "Offline"
+    var nodeStatusText: String = "Offline"
+    var operatorStatusText: String = "Offline"
     var gatewayServerName: String?
     var gatewayRemoteAddress: String?
     var connectedGatewayID: String?
@@ -26,6 +28,7 @@ final class NodeAppModel {
     var mainSessionKey: String = "main"
 
     private let gateway = GatewayNodeSession()
+    private let operatorGateway = GatewayOperatorSession()
     private var gatewayTask: Task<Void, Never>?
     private var voiceWakeSyncTask: Task<Void, Never>?
     @ObservationIgnored private var cameraHUDDismissTask: Task<Void, Never>?
@@ -35,7 +38,11 @@ final class NodeAppModel {
     private var lastAutoA2uiURL: String?
 
     private var gatewayConnected = false
+    private var nodeChannelReady = false
+    private var operatorChannelReady = false
+    private var fullyConnectedNotified = false
     var gatewaySession: GatewayNodeSession { self.gateway }
+    var operatorSession: GatewayOperatorSession { self.operatorGateway }
 
     var cameraHUDText: String?
     var cameraHUDKind: CameraHUDKind?
@@ -55,7 +62,7 @@ final class NodeAppModel {
 
         let enabled = UserDefaults.standard.bool(forKey: "voiceWake.enabled")
         self.voiceWake.setEnabled(enabled)
-        self.talkMode.attachGateway(self.gateway)
+        self.talkMode.attachGateway(self.operatorGateway)
         let talkEnabled = UserDefaults.standard.bool(forKey: "talk.enabled")
         self.talkMode.setEnabled(talkEnabled)
 
@@ -209,7 +216,8 @@ final class NodeAppModel {
         tls: GatewayTLSParams?,
         token: String?,
         password: String?,
-        connectOptions: GatewayConnectOptions)
+        nodeConnectOptions: GatewayConnectOptions,
+        operatorConnectOptions: GatewayConnectOptions)
     {
         self.gatewayTask?.cancel()
         self.gatewayServerName = nil
@@ -222,8 +230,46 @@ final class NodeAppModel {
         let sessionBox = tls.map { WebSocketSessionBox(session: GatewayTLSPinningSession(params: $0)) }
 
         self.gatewayTask = Task {
+            // Keep a single connection attempt alive and only transition back to "Connecting…"
+            // after a real disconnect. Previously we were resetting the UI state in a tight loop,
+            // which made the app look stuck even when the websocket was connected.
+            final class DisconnectLatch: @unchecked Sendable {
+                private let lock = NSLock()
+                private var continuation: CheckedContinuation<String, Never>?
+                private var resolved: String?
+
+                func wait() async -> String {
+                    if let resolved { return resolved }
+                    return await withCheckedContinuation { cont in
+                        self.lock.lock()
+                        if let resolved = self.resolved {
+                            self.lock.unlock()
+                            cont.resume(returning: resolved)
+                            return
+                        }
+                        self.continuation = cont
+                        self.lock.unlock()
+                    }
+                }
+
+                func resolve(_ reason: String) {
+                    self.lock.lock()
+                    if self.resolved != nil {
+                        self.lock.unlock()
+                        return
+                    }
+                    self.resolved = reason
+                    let cont = self.continuation
+                    self.continuation = nil
+                    self.lock.unlock()
+                    cont?.resume(returning: reason)
+                }
+            }
+
             var attempt = 0
             while !Task.isCancelled {
+                let latch = DisconnectLatch()
+
                 await MainActor.run {
                     if attempt == 0 {
                         self.gatewayStatusText = "Connecting…"
@@ -232,40 +278,49 @@ final class NodeAppModel {
                     }
                     self.gatewayServerName = nil
                     self.gatewayRemoteAddress = nil
+                    self.gatewayConnected = false
+                    self.nodeChannelReady = false
+                    self.operatorChannelReady = false
+                    self.fullyConnectedNotified = false
+                    self.nodeStatusText = "Connecting…"
+                    self.operatorStatusText = "Connecting…"
                 }
 
                 do {
+                    // Connect node channel (role=node) so the gateway can invoke camera/screen/canvas commands.
                     try await self.gateway.connect(
                         url: url,
                         token: token,
                         password: password,
-                        connectOptions: connectOptions,
+                        connectOptions: nodeConnectOptions,
                         sessionBox: sessionBox,
                         onConnected: { [weak self] in
                             guard let self else { return }
                             await MainActor.run {
-                                self.gatewayStatusText = "Connected"
+                                self.nodeChannelReady = true
+                                // Show node connectivity immediately; operator may still be pending pairing.
+                                self.gatewayStatusText = "Connected (node)"
                                 self.gatewayServerName = url.host ?? "gateway"
                                 self.gatewayConnected = true
+                                self.nodeStatusText = "Connected"
                             }
-                            if let addr = await self.gateway.currentRemoteAddress() {
-                                await MainActor.run {
-                                    self.gatewayRemoteAddress = addr
-                                }
-                            }
-                            await self.refreshBrandingFromGateway()
-                            await self.startVoiceWakeSync()
                             await self.showA2UIOnConnectIfNeeded()
+                            await self.maybeNotifyFullyConnected(url: url)
                         },
                         onDisconnected: { [weak self] reason in
                             guard let self else { return }
                             await MainActor.run {
-                                self.gatewayStatusText = "Disconnected"
                                 self.gatewayRemoteAddress = nil
                                 self.gatewayConnected = false
+                                self.nodeChannelReady = false
+                                self.operatorChannelReady = false
+                                self.fullyConnectedNotified = false
+                                self.nodeStatusText = "Disconnected: \(reason)"
+                                self.operatorStatusText = "Disconnected"
                                 self.showLocalCanvasOnDisconnect()
                                 self.gatewayStatusText = "Disconnected: \(reason)"
                             }
+                            latch.resolve(reason)
                         },
                         onInvoke: { [weak self] req in
                             guard let self else {
@@ -279,9 +334,49 @@ final class NodeAppModel {
                             return await self.handleInvoke(req)
                         })
 
-                    if Task.isCancelled { break }
-                    attempt = 0
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    // Connect operator channel (role=operator) so chat/settings RPC calls are authorized.
+                    do {
+                        try await self.operatorGateway.connect(
+                            url: url,
+                            token: token,
+                            password: password,
+                            connectOptions: operatorConnectOptions,
+                            sessionBox: sessionBox,
+                            onConnected: { [weak self] in
+                                guard let self else { return }
+                                await MainActor.run {
+                                    self.operatorChannelReady = true
+                                    self.operatorStatusText = "Connected"
+                                }
+                                await self.maybeNotifyFullyConnected(url: url)
+                            },
+                            onDisconnected: { [weak self] reason in
+                                guard let self else { return }
+                                await MainActor.run {
+                                    self.operatorChannelReady = false
+                                    self.fullyConnectedNotified = false
+                                    // Keep the node channel alive; operator can drop independently.
+                                    self.gatewayStatusText = "Operator disconnected: \(reason)"
+                                    self.operatorStatusText = "Disconnected: \(reason)"
+                                }
+                            }
+                        )
+                    } catch {
+                        // Don't tear down node connectivity if operator pairing/auth isn't ready yet.
+                        let errorText = Self.prettyGatewayConnectError(error)
+                        await MainActor.run {
+                            self.operatorChannelReady = false
+                            self.fullyConnectedNotified = false
+                            self.gatewayStatusText = "Operator connect failed: \(errorText)"
+                            self.operatorStatusText = "Failed: \(errorText)"
+                        }
+                    }
+
+                    // Wait until the node link actually disconnects before attempting to reconnect.
+                    _ = await latch.wait()
+                    attempt += 1
+                    let sleepSeconds = min(8.0, 0.5 * pow(1.7, Double(attempt)))
+                    try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
                 } catch {
                     if Task.isCancelled { break }
                     attempt += 1
@@ -290,6 +385,8 @@ final class NodeAppModel {
                         self.gatewayServerName = nil
                         self.gatewayRemoteAddress = nil
                         self.gatewayConnected = false
+                        self.nodeStatusText = "Error: \(error.localizedDescription)"
+                        self.operatorStatusText = "Offline"
                         self.showLocalCanvasOnDisconnect()
                     }
                     let sleepSeconds = min(8.0, 0.5 * pow(1.7, Double(attempt)))
@@ -303,6 +400,8 @@ final class NodeAppModel {
                 self.gatewayRemoteAddress = nil
                 self.connectedGatewayID = nil
                 self.gatewayConnected = false
+                self.nodeStatusText = "Offline"
+                self.operatorStatusText = "Offline"
                 self.seamColorHex = nil
                 if !SessionKey.isCanonicalMainSessionKey(self.mainSessionKey) {
                     self.mainSessionKey = "main"
@@ -313,23 +412,81 @@ final class NodeAppModel {
         }
     }
 
+    private func maybeNotifyFullyConnected(url: URL) async {
+        let shouldNotify = await MainActor.run { () -> Bool in
+            if self.fullyConnectedNotified { return false }
+            guard self.nodeChannelReady && self.operatorChannelReady else { return false }
+            self.fullyConnectedNotified = true
+            return true
+        }
+        guard shouldNotify else { return }
+        await self.onFullyConnected(url: url)
+    }
+
+    private func onFullyConnected(url: URL) async {
+        await MainActor.run {
+            self.gatewayStatusText = "Connected"
+            self.gatewayServerName = url.host ?? "gateway"
+            self.gatewayConnected = true
+            self.nodeStatusText = "Connected"
+            self.operatorStatusText = "Connected"
+        }
+        let opAddr = await self.operatorGateway.currentRemoteAddress()
+        let nodeAddr = await self.gateway.currentRemoteAddress()
+        if let addr = opAddr ?? nodeAddr {
+            await MainActor.run {
+                self.gatewayRemoteAddress = addr
+            }
+        }
+        await self.refreshBrandingFromGateway()
+        await self.startVoiceWakeSync()
+        await self.showA2UIOnConnectIfNeeded()
+    }
+
     func disconnectGateway() {
         self.gatewayTask?.cancel()
         self.gatewayTask = nil
         self.voiceWakeSyncTask?.cancel()
         self.voiceWakeSyncTask = nil
-        Task { await self.gateway.disconnect() }
+        Task {
+            await self.gateway.disconnect()
+            await self.operatorGateway.disconnect()
+        }
         self.gatewayStatusText = "Offline"
         self.gatewayServerName = nil
         self.gatewayRemoteAddress = nil
         self.connectedGatewayID = nil
         self.gatewayConnected = false
+        self.nodeStatusText = "Offline"
+        self.operatorStatusText = "Offline"
         self.seamColorHex = nil
         if !SessionKey.isCanonicalMainSessionKey(self.mainSessionKey) {
             self.mainSessionKey = "main"
             self.talkMode.updateMainSessionKey(self.mainSessionKey)
         }
         self.showLocalCanvasOnDisconnect()
+    }
+
+    private static func prettyGatewayConnectError(_ error: Error) -> String {
+        if let e = error as? GatewayResponseError, e.method == "connect" {
+            if e.code == "NOT_PAIRED" {
+                if let requestId = Self.extractPairingRequestId(details: e.details) {
+                    return "pairing required (requestId: \(requestId))"
+                }
+                return "pairing required"
+            }
+            return e.errorDescription ?? e.message
+        }
+        return error.localizedDescription
+    }
+
+    private static func extractPairingRequestId(details: [String: OpenClawKit.AnyCodable]) -> String? {
+        // Gateway errors typically embed `details: { requestId: "..." }` inside the error object.
+        // Here we receive a flattened dictionary of error fields; try the nested `details` field first.
+        if let nestedAny = details["details"], let nested = nestedAny.value as? [String: OpenClawKit.AnyCodable] {
+            return (nested["requestId"]?.value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
     }
 
     private func applyMainSessionKey(_ key: String?) {
@@ -361,7 +518,7 @@ final class NodeAppModel {
 
     private func refreshBrandingFromGateway() async {
         do {
-            let res = try await self.gateway.request(method: "config.get", paramsJSON: "{}", timeoutSeconds: 8)
+            let res = try await self.operatorGateway.request(method: "config.get", paramsJSON: "{}", timeoutSeconds: 8)
             guard let json = try JSONSerialization.jsonObject(with: res) as? [String: Any] else { return }
             guard let config = json["config"] as? [String: Any] else { return }
             let ui = config["ui"] as? [String: Any]
@@ -392,7 +549,7 @@ final class NodeAppModel {
         else { return }
 
         do {
-            _ = try await self.gateway.request(method: "voicewake.set", paramsJSON: json, timeoutSeconds: 12)
+            _ = try await self.operatorGateway.request(method: "voicewake.set", paramsJSON: json, timeoutSeconds: 12)
         } catch {
             // Best-effort only.
         }
@@ -405,7 +562,7 @@ final class NodeAppModel {
 
             await self.refreshWakeWordsFromGateway()
 
-            let stream = await self.gateway.subscribeServerEvents(bufferingNewest: 200)
+            let stream = await self.operatorGateway.subscribeServerEvents(bufferingNewest: 200)
             for await evt in stream {
                 if Task.isCancelled { return }
                 guard evt.event == "voicewake.changed" else { continue }
@@ -420,7 +577,7 @@ final class NodeAppModel {
 
     private func refreshWakeWordsFromGateway() async {
         do {
-            let data = try await self.gateway.request(method: "voicewake.get", paramsJSON: "{}", timeoutSeconds: 8)
+            let data = try await self.operatorGateway.request(method: "voicewake.get", paramsJSON: "{}", timeoutSeconds: 8)
             guard let triggers = VoiceWakePreferences.decodeGatewayTriggers(from: data) else { return }
             VoiceWakePreferences.saveTriggerWords(triggers)
         } catch {
