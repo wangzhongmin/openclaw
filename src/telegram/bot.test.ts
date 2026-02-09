@@ -878,6 +878,7 @@ describe("createTelegramBot", () => {
 
     await handler({
       message: {
+        message_id: 10001,
         chat: { id: 7, type: "private" },
         text: "Sure, see below",
         date: 1736380800,
@@ -911,6 +912,7 @@ describe("createTelegramBot", () => {
 
     await handler({
       message: {
+        message_id: 10002,
         chat: { id: 7, type: "private" },
         text: "Sure, see below",
         date: 1736380800,
@@ -947,6 +949,7 @@ describe("createTelegramBot", () => {
 
     await handler({
       message: {
+        message_id: 10003,
         chat: { id: 7, type: "private" },
         text: "Sure, see below",
         date: 1736380800,
