@@ -377,6 +377,7 @@ export async function ensureFunnel(
       if (stderr.trim()) {
         runtime.error(colorize(rich, theme.muted, `stderr: ${stderr.trim()}`));
       }
+      runtime.error(String(err));
       log.error("Tailscale funnel failed", { error: err });
     }
     runtime.exit(1);
