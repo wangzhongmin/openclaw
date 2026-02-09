@@ -117,6 +117,8 @@ export type ConfigIoDeps = {
   homedir?: () => string;
   configPath?: string;
   logger?: Pick<typeof console, "error" | "warn">;
+  /** When true, throw on INVALID_CONFIG instead of returning empty config. Used by gateway to fail closed. */
+  strict?: boolean;
 };
 
 function warnOnConfigMiskeys(raw: unknown, logger: Pick<typeof console, "warn">): void {
@@ -188,6 +190,7 @@ function normalizeDeps(overrides: ConfigIoDeps = {}): Required<ConfigIoDeps> {
       overrides.homedir ?? (() => resolveRequiredHomeDir(overrides.env ?? process.env, os.homedir)),
     configPath: overrides.configPath ?? "",
     logger: overrides.logger ?? console,
+    strict: overrides.strict ?? false,
   };
 }
 
@@ -315,6 +318,12 @@ export function createConfigIO(overrides: ConfigIoDeps = {}) {
       }
       const error = err as { code?: string };
       if (error?.code === "INVALID_CONFIG") {
+        if (deps.strict) {
+          // Fail closed in strict mode (gateway): do not start with empty config
+          // This prevents security settings from resetting to insecure defaults
+          throw err;
+        }
+        // Fail open in non-strict mode (CLI): allow commands to run for config repair
         return {};
       }
       deps.logger.error(`Failed to read config at ${configPath}`, err);
@@ -582,8 +591,8 @@ function clearConfigCache(): void {
   configCache = null;
 }
 
-export function loadConfig(): OpenClawConfig {
-  const io = createConfigIO();
+export function loadConfig(opts?: { strict?: boolean }): OpenClawConfig {
+  const io = createConfigIO(opts?.strict ? { strict: true } : undefined);
   const configPath = io.configPath;
   const now = Date.now();
   if (shouldUseConfigCache(process.env)) {
