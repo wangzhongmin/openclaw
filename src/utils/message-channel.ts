@@ -76,6 +76,9 @@ export function normalizeMessageChannel(raw?: string | null): string | undefined
   if (normalized === INTERNAL_MESSAGE_CHANNEL) {
     return INTERNAL_MESSAGE_CHANNEL;
   }
+  if (normalized === WEBCHAT_MESSAGE_CHANNEL) {
+    return WEBCHAT_MESSAGE_CHANNEL;
+  }
   const builtIn = normalizeChatChannelId(normalized);
   if (builtIn) {
     return builtIn;
