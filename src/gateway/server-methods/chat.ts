@@ -1,16 +1,23 @@
-import { CURRENT_SESSION_VERSION, SessionManager } from "@mariozechner/pi-coding-agent";
+import { SessionManager } from "@mariozechner/pi-coding-agent";
 import fs from "node:fs";
 import path from "node:path";
 import type { MsgContext } from "../../auto-reply/templating.js";
 import type { GatewayRequestContext, GatewayRequestHandlers } from "./types.js";
 import { resolveSessionAgentId } from "../../agents/agent-scope.js";
+import { resolveEffectiveMessagesConfig } from "../../agents/identity.js";
 import { resolveThinkingDefault } from "../../agents/model-selection.js";
 import { resolveAgentTimeoutMs } from "../../agents/timeout.js";
 import { dispatchInboundMessage } from "../../auto-reply/dispatch.js";
 import { createReplyDispatcher } from "../../auto-reply/reply/reply-dispatcher.js";
+import { HEARTBEAT_TOKEN } from "../../auto-reply/tokens.js";
 import { createReplyPrefixOptions } from "../../channels/reply-prefix.js";
+import { resolveHeartbeatVisibility } from "../../infra/heartbeat-visibility.js";
 import { resolveSendPolicy } from "../../sessions/send-policy.js";
-import { INTERNAL_MESSAGE_CHANNEL } from "../../utils/message-channel.js";
+import { deliveryContextFromSession } from "../../utils/delivery-context.js";
+import {
+  INTERNAL_MESSAGE_CHANNEL,
+  resolveGatewayMessageChannel,
+} from "../../utils/message-channel.js";
 import {
   abortChatRunById,
   abortChatRunsForSessionKey,
@@ -63,29 +70,6 @@ function resolveTranscriptPath(params: {
   return path.join(path.dirname(storePath), `${sessionId}.jsonl`);
 }
 
-function ensureTranscriptFile(params: { transcriptPath: string; sessionId: string }): {
-  ok: boolean;
-  error?: string;
-} {
-  if (fs.existsSync(params.transcriptPath)) {
-    return { ok: true };
-  }
-  try {
-    fs.mkdirSync(path.dirname(params.transcriptPath), { recursive: true });
-    const header = {
-      type: "session",
-      version: CURRENT_SESSION_VERSION,
-      id: params.sessionId,
-      timestamp: new Date().toISOString(),
-      cwd: process.cwd(),
-    };
-    fs.writeFileSync(params.transcriptPath, `${JSON.stringify(header)}\n`, "utf-8");
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
 function appendAssistantTranscriptMessage(params: {
   message: string;
   label?: string;
@@ -104,16 +88,7 @@ function appendAssistantTranscriptMessage(params: {
   }
 
   if (!fs.existsSync(transcriptPath)) {
-    if (!params.createIfMissing) {
-      return { ok: false, error: "transcript file not found" };
-    }
-    const ensured = ensureTranscriptFile({
-      transcriptPath,
-      sessionId: params.sessionId,
-    });
-    if (!ensured.ok) {
-      return { ok: false, error: ensured.error ?? "failed to create transcript file" };
-    }
+    return { ok: false, error: "transcript file not found" };
   }
 
   const now = Date.now();
@@ -163,6 +138,41 @@ function nextChatSeq(context: { agentRunSeq: Map<string, number> }, runId: strin
   return next;
 }
 
+function extractMessageText(message: unknown): string | null {
+  if (!message || typeof message !== "object") {
+    return null;
+  }
+  const entry = message as Record<string, unknown>;
+  const getStringValue = (value: unknown): string | null => {
+    if (typeof value !== "string") {
+      return null;
+    }
+    const trimmed = value.trim();
+    return trimmed ? trimmed : null;
+  };
+  const textFromField = getStringValue(entry.text) ?? getStringValue(entry.content);
+  if (textFromField) {
+    return textFromField;
+  }
+  if (Array.isArray(entry.content)) {
+    for (const part of entry.content) {
+      if (!part || typeof part !== "object") {
+        continue;
+      }
+      const candidate = getStringValue((part as Record<string, unknown>).text);
+      if (candidate) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function isHeartbeatAckMessage(message: unknown, ackCandidates: Set<string>): boolean {
+  const text = extractMessageText(message);
+  return text !== null && ackCandidates.has(text);
+}
+
 function broadcastChatFinal(params: {
   context: Pick<GatewayRequestContext, "broadcast" | "nodeSendToSession" | "agentRunSeq">;
   runId: string;
@@ -200,7 +210,7 @@ function broadcastChatError(params: {
 }
 
 export const chatHandlers: GatewayRequestHandlers = {
-  "chat.history": async ({ params, respond, context }) => {
+  "chat.history": async ({ params, respond, context, client, isWebchatConnect }) => {
     if (!validateChatHistoryParams(params)) {
       respond(
         false,
@@ -217,6 +227,7 @@ export const chatHandlers: GatewayRequestHandlers = {
       limit?: number;
     };
     const { cfg, storePath, entry } = loadSessionEntry(sessionKey);
+    const sessionAgentId = resolveSessionAgentId({ sessionKey, config: cfg });
     const sessionId = entry?.sessionId;
     const rawMessages =
       sessionId && storePath ? readSessionMessages(sessionId, storePath, entry?.sessionFile) : [];
@@ -227,13 +238,22 @@ export const chatHandlers: GatewayRequestHandlers = {
     const sliced = rawMessages.length > max ? rawMessages.slice(-max) : rawMessages;
     const sanitized = stripEnvelopeFromMessages(sliced);
     const capped = capArrayByJsonBytes(sanitized, getMaxChatHistoryMessagesBytes()).items;
+
+    const deliveryContext = deliveryContextFromSession(entry);
+    const rawChannel = deliveryContext?.channel ?? entry?.channel ?? entry?.lastChannel;
+    let resolvedChannel = resolveGatewayMessageChannel(rawChannel);
+    if (!resolvedChannel && isWebchatConnect(client?.connect)) {
+      resolvedChannel = "webchat";
+    }
+    resolvedChannel ??= INTERNAL_MESSAGE_CHANNEL;
+    const sessionAccountId = deliveryContext?.accountId ?? entry?.lastAccountId;
+
     let thinkingLevel = entry?.thinkingLevel;
     if (!thinkingLevel) {
       const configured = cfg.agents?.defaults?.thinkingDefault;
       if (configured) {
         thinkingLevel = configured;
       } else {
-        const sessionAgentId = resolveSessionAgentId({ sessionKey, config: cfg });
         const { provider, model } = resolveSessionModelRef(cfg, entry, sessionAgentId);
         const catalog = await context.loadGatewayModelCatalog();
         thinkingLevel = resolveThinkingDefault({
@@ -245,10 +265,33 @@ export const chatHandlers: GatewayRequestHandlers = {
       }
     }
     const verboseLevel = entry?.verboseLevel ?? cfg.agents?.defaults?.verboseDefault;
+
+    const visibility = resolveHeartbeatVisibility({
+      cfg,
+      channel: resolvedChannel,
+      accountId: sessionAccountId,
+    });
+    const { responsePrefix } = resolveEffectiveMessagesConfig(cfg, sessionAgentId, {
+      channel: resolvedChannel,
+      accountId: sessionAccountId,
+    });
+    const heartbeatOkText = responsePrefix
+      ? `${responsePrefix} ${HEARTBEAT_TOKEN}`
+      : HEARTBEAT_TOKEN;
+    const trimmedHeartbeatOkText = heartbeatOkText.trim();
+    const ackCandidates = new Set<string>();
+    ackCandidates.add(HEARTBEAT_TOKEN);
+    if (trimmedHeartbeatOkText) {
+      ackCandidates.add(trimmedHeartbeatOkText);
+    }
+    const resultMessages = visibility.showOk
+      ? capped
+      : capped.filter((message) => !isHeartbeatAckMessage(message, ackCandidates));
+
     respond(true, {
       sessionKey,
       sessionId,
-      messages: capped,
+      messages: resultMessages,
       thinkingLevel,
       verboseLevel,
     });
@@ -315,7 +358,7 @@ export const chatHandlers: GatewayRequestHandlers = {
       runIds: res.aborted ? [runId] : [],
     });
   },
-  "chat.send": async ({ params, respond, context, client }) => {
+  "chat.send": async ({ params, respond, context, client, isWebchatConnect }) => {
     if (!validateChatSendParams(params)) {
       respond(
         false,
@@ -470,6 +513,9 @@ export const chatHandlers: GatewayRequestHandlers = {
       // See: https://github.com/moltbot/moltbot/issues/3658
       const stampedMessage = injectTimestamp(parsedMessage, timestampOptsFromConfig(cfg));
 
+      const effectiveChannel = isWebchatConnect(client?.connect)
+        ? "webchat"
+        : INTERNAL_MESSAGE_CHANNEL;
       const ctx: MsgContext = {
         Body: parsedMessage,
         BodyForAgent: stampedMessage,
@@ -477,9 +523,9 @@ export const chatHandlers: GatewayRequestHandlers = {
         RawBody: parsedMessage,
         CommandBody: commandBody,
         SessionKey: sessionKey,
-        Provider: INTERNAL_MESSAGE_CHANNEL,
-        Surface: INTERNAL_MESSAGE_CHANNEL,
-        OriginatingChannel: INTERNAL_MESSAGE_CHANNEL,
+        Provider: effectiveChannel,
+        Surface: effectiveChannel,
+        OriginatingChannel: effectiveChannel,
         ChatType: "direct",
         CommandAuthorized: true,
         MessageSid: clientRunId,
@@ -496,7 +542,7 @@ export const chatHandlers: GatewayRequestHandlers = {
       const { onModelSelected, ...prefixOptions } = createReplyPrefixOptions({
         cfg,
         agentId,
-        channel: INTERNAL_MESSAGE_CHANNEL,
+        channel: effectiveChannel,
       });
       const finalReplyParts: string[] = [];
       const dispatcher = createReplyDispatcher({
@@ -540,14 +586,15 @@ export const chatHandlers: GatewayRequestHandlers = {
           onModelSelected,
         },
       })
-        .then(() => {
+        .then(async () => {
+          await dispatcher.waitForIdle();
           if (!agentRunStarted) {
             const combinedReply = finalReplyParts
               .map((part) => part.trim())
               .filter(Boolean)
               .join("\n\n")
               .trim();
-            let message: Record<string, unknown> | undefined;
+            let message: (Record<string, unknown> & { command?: boolean }) | undefined;
             if (combinedReply) {
               const { storePath: latestStorePath, entry: latestEntry } =
                 loadSessionEntry(sessionKey);
@@ -576,6 +623,17 @@ export const chatHandlers: GatewayRequestHandlers = {
                   usage: { input: 0, output: 0, totalTokens: 0 },
                 };
               }
+            } else {
+              // Command had no output text (unlikely for /context list but possible)
+              message = {
+                role: "assistant",
+                content: [{ type: "text", text: "" }],
+                timestamp: Date.now(),
+                stopReason: "injected",
+              };
+            }
+            if (message) {
+              message.command = true;
             }
             broadcastChatFinal({
               context,
