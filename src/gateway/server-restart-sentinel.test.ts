@@ -80,6 +80,7 @@ describe("server restart sentinel", () => {
 
     const resolveTargetSpy = vi
       .spyOn(targets, "resolveOutboundTarget")
+      // oxlint-disable-next-line typescript/no-explicit-any
       .mockReturnValue({ ok: true, to: "+15555550123" } as any);
     const agentCommandSpy = vi.spyOn(agentModule, "agentCommand").mockResolvedValue(undefined);
 
