@@ -17,6 +17,9 @@ import { getActivePluginRegistry } from "../plugins/runtime.js";
 export const INTERNAL_MESSAGE_CHANNEL = "internal" as const;
 export type InternalMessageChannel = typeof INTERNAL_MESSAGE_CHANNEL;
 
+export const WEBCHAT_MESSAGE_CHANNEL = "webchat" as const;
+export type WebchatMessageChannel = typeof WEBCHAT_MESSAGE_CHANNEL;
+
 const MARKDOWN_CAPABLE_CHANNELS = new Set<string>([
   "slack",
   "telegram",
@@ -24,7 +27,7 @@ const MARKDOWN_CAPABLE_CHANNELS = new Set<string>([
   "discord",
   "googlechat",
   "tui",
-  "webchat",
+  WEBCHAT_MESSAGE_CHANNEL,
   INTERNAL_MESSAGE_CHANNEL,
 ]);
 
@@ -43,6 +46,18 @@ export function isGatewayCliClient(client?: GatewayClientInfoLike | null): boole
 
 export function isInternalMessageChannel(raw?: string | null): raw is InternalMessageChannel {
   return normalizeMessageChannel(raw) === INTERNAL_MESSAGE_CHANNEL;
+}
+
+export function isWebchatMessageChannel(raw?: string | null): raw is WebchatMessageChannel {
+  return normalizeMessageChannel(raw) === WEBCHAT_MESSAGE_CHANNEL;
+}
+
+/** Returns true if the channel is 'webchat' or 'internal' (gateway client channels). */
+export function isClientMessageChannel(
+  raw?: string | null,
+): raw is WebchatMessageChannel | InternalMessageChannel {
+  const normalized = normalizeMessageChannel(raw);
+  return normalized === WEBCHAT_MESSAGE_CHANNEL || normalized === INTERNAL_MESSAGE_CHANNEL;
 }
 
 export function isWebchatClient(client?: GatewayClientInfoLike | null): boolean {
@@ -98,11 +113,15 @@ export const listDeliverableMessageChannels = (): ChannelId[] =>
 
 export type DeliverableMessageChannel = ChannelId;
 
-export type GatewayMessageChannel = DeliverableMessageChannel | InternalMessageChannel;
+export type GatewayMessageChannel =
+  | DeliverableMessageChannel
+  | InternalMessageChannel
+  | WebchatMessageChannel;
 
 export const listGatewayMessageChannels = (): GatewayMessageChannel[] => [
   ...listDeliverableMessageChannels(),
   INTERNAL_MESSAGE_CHANNEL,
+  WEBCHAT_MESSAGE_CHANNEL,
 ];
 
 export const listGatewayAgentChannelAliases = (): string[] =>
