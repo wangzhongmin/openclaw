@@ -200,7 +200,7 @@ function broadcastChatError(params: {
 }
 
 export const chatHandlers: GatewayRequestHandlers = {
-  "chat.history": async ({ params, respond, context }) => {
+  "chat.history": async ({ params, respond, context, client, isWebchatConnect }) => {
     if (!validateChatHistoryParams(params)) {
       respond(
         false,
@@ -217,6 +217,7 @@ export const chatHandlers: GatewayRequestHandlers = {
       limit?: number;
     };
     const { cfg, storePath, entry } = loadSessionEntry(sessionKey);
+    const sessionAgentId = resolveSessionAgentId({ sessionKey, config: cfg });
     const sessionId = entry?.sessionId;
     const rawMessages =
       sessionId && storePath ? readSessionMessages(sessionId, storePath, entry?.sessionFile) : [];
@@ -227,13 +228,22 @@ export const chatHandlers: GatewayRequestHandlers = {
     const sliced = rawMessages.length > max ? rawMessages.slice(-max) : rawMessages;
     const sanitized = stripEnvelopeFromMessages(sliced);
     const capped = capArrayByJsonBytes(sanitized, getMaxChatHistoryMessagesBytes()).items;
+
+    const deliveryContext = deliveryContextFromSession(entry);
+    const rawChannel = deliveryContext?.channel ?? entry?.channel ?? entry?.lastChannel;
+    let resolvedChannel = resolveGatewayMessageChannel(rawChannel);
+    if (!resolvedChannel && isWebchatConnect(client?.connect)) {
+      resolvedChannel = "webchat";
+    }
+    resolvedChannel ??= INTERNAL_MESSAGE_CHANNEL;
+    const sessionAccountId = deliveryContext?.accountId ?? entry?.lastAccountId;
+
     let thinkingLevel = entry?.thinkingLevel;
     if (!thinkingLevel) {
       const configured = cfg.agents?.defaults?.thinkingDefault;
       if (configured) {
         thinkingLevel = configured;
       } else {
-        const sessionAgentId = resolveSessionAgentId({ sessionKey, config: cfg });
         const { provider, model } = resolveSessionModelRef(cfg, entry, sessionAgentId);
         const catalog = await context.loadGatewayModelCatalog();
         thinkingLevel = resolveThinkingDefault({
@@ -245,10 +255,33 @@ export const chatHandlers: GatewayRequestHandlers = {
       }
     }
     const verboseLevel = entry?.verboseLevel ?? cfg.agents?.defaults?.verboseDefault;
+
+    const visibility = resolveHeartbeatVisibility({
+      cfg,
+      channel: resolvedChannel,
+      accountId: sessionAccountId,
+    });
+    const { responsePrefix } = resolveEffectiveMessagesConfig(cfg, sessionAgentId, {
+      channel: resolvedChannel,
+      accountId: sessionAccountId,
+    });
+    const heartbeatOkText = responsePrefix
+      ? `${responsePrefix} ${HEARTBEAT_TOKEN}`
+      : HEARTBEAT_TOKEN;
+    const trimmedHeartbeatOkText = heartbeatOkText.trim();
+    const ackCandidates = new Set<string>();
+    ackCandidates.add(HEARTBEAT_TOKEN);
+    if (trimmedHeartbeatOkText) {
+      ackCandidates.add(trimmedHeartbeatOkText);
+    }
+    const resultMessages = visibility.showOk
+      ? capped
+      : capped.filter((message) => !isHeartbeatAckMessage(message, ackCandidates));
+
     respond(true, {
       sessionKey,
       sessionId,
-      messages: capped,
+      messages: resultMessages,
       thinkingLevel,
       verboseLevel,
     });
@@ -315,7 +348,7 @@ export const chatHandlers: GatewayRequestHandlers = {
       runIds: res.aborted ? [runId] : [],
     });
   },
-  "chat.send": async ({ params, respond, context, client }) => {
+  "chat.send": async ({ params, respond, context, client, isWebchatConnect }) => {
     if (!validateChatSendParams(params)) {
       respond(
         false,
@@ -470,6 +503,9 @@ export const chatHandlers: GatewayRequestHandlers = {
       // See: https://github.com/moltbot/moltbot/issues/3658
       const stampedMessage = injectTimestamp(parsedMessage, timestampOptsFromConfig(cfg));
 
+      const effectiveChannel = isWebchatConnect(client?.connect)
+        ? "webchat"
+        : INTERNAL_MESSAGE_CHANNEL;
       const ctx: MsgContext = {
         Body: parsedMessage,
         BodyForAgent: stampedMessage,
@@ -477,9 +513,9 @@ export const chatHandlers: GatewayRequestHandlers = {
         RawBody: parsedMessage,
         CommandBody: commandBody,
         SessionKey: sessionKey,
-        Provider: INTERNAL_MESSAGE_CHANNEL,
-        Surface: INTERNAL_MESSAGE_CHANNEL,
-        OriginatingChannel: INTERNAL_MESSAGE_CHANNEL,
+        Provider: effectiveChannel,
+        Surface: effectiveChannel,
+        OriginatingChannel: effectiveChannel,
         ChatType: "direct",
         CommandAuthorized: true,
         MessageSid: clientRunId,
