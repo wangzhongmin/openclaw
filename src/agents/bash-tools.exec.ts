@@ -2,6 +2,8 @@ import type { AgentTool, AgentToolResult } from "@mariozechner/pi-agent-core";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { Type } from "@sinclair/typebox";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { BashSandboxConfig } from "./bash-tools.shared.js";
 import {
@@ -55,6 +57,52 @@ import { buildCursorPositionResponse, stripDsrRequests } from "./pty-dsr.js";
 import { getShellConfig, sanitizeBinaryOutput } from "./shell-utils.js";
 import { callGatewayTool } from "./tools/gateway.js";
 import { listNodes, resolveNodeIdFromList } from "./tools/nodes-utils.js";
+
+/**
+ * Detects if a command string contains multi-line script content that would fail
+ * when executed directly through a shell (e.g., Python code with 'import' statements
+ * being interpreted as ImageMagick commands).
+ *
+ * See: https://github.com/openclaw/openclaw/issues/11724
+ */
+function detectScriptContent(command: string): { isScript: boolean; reason?: string } {
+  // Quick check: must contain newlines to be multi-line
+  if (!command.includes("\n") && !command.includes("\r")) {
+    return { isScript: false };
+  }
+
+  const trimmed = command.trim();
+
+  // Check for shebang - definitely a script
+  if (trimmed.startsWith("#!")) {
+    return {
+      isScript: true,
+      reason: "Shebang detected (#!). Multi-line scripts must be written to a file first.",
+    };
+  }
+
+  // Check for Python-specific keywords that would fail in shell
+  // Use multiline flag (/m) so ^ matches start of any line, not just start of string
+  const pythonIndicators = [
+    /^import\s+\w+/m, // import statements at start of line
+    /^from\s+\w+\s+import/m, // from ... import statements
+    /^def\s+\w+\s*\(/m, // function definitions
+    /^class\s+\w+/m, // class definitions
+    /print\s*\(/, // Python 3 print
+  ];
+
+  for (const pattern of pythonIndicators) {
+    if (pattern.test(trimmed)) {
+      return {
+        isScript: true,
+        reason:
+          "Python code detected. 'import' and similar keywords are interpreted as shell commands (e.g., ImageMagick). Write the script to a file first.",
+      };
+    }
+  }
+
+  return { isScript: false };
+}
 
 // Security: Blocklist of environment variables that could alter execution flow
 // or inject code when running on non-sandboxed hosts (Gateway/Node).
@@ -997,6 +1045,104 @@ export function createExecTool(
       }
       applyPathPrepend(env, defaultPathPrepend);
 
+      // Fix for Issue #11724: Detect and handle multi-line script content
+      // https://github.com/openclaw/openclaw/issues/11724
+      const scriptDetection = detectScriptContent(params.command);
+      let command = params.command;
+      let tempScriptFile: string | undefined;
+
+      // Helper for idempotent temp file cleanup
+      const cleanupTempScriptFile = () => {
+        if (tempScriptFile) {
+          try {
+            fs.unlinkSync(tempScriptFile);
+          } catch {
+            // Ignore cleanup errors (file may not exist)
+          }
+        }
+      };
+
+      if (scriptDetection.isScript) {
+        // Only apply temp file fix for local gateway execution
+        // host=node won't work because the temp file won't exist on the remote node
+        if (host === "node") {
+          throw new Error(
+            "Multi-line scripts cannot be executed with host=node. " +
+              "The script content would need to be on the remote node. " +
+              "Please write the script to a file on the target node first, then execute it.",
+          );
+        }
+
+        // For sandbox or gateway, we can use temp files (sandbox mounts workspace)
+        if (host === "gateway" || sandbox) {
+          // Auto-convert script to temp file execution
+          // Parse interpreter and arguments separately to handle shebangs with args correctly
+          // e.g., #!/usr/bin/env python3 -u -> interpreter="python3", args=["-u"]
+          let interpreter = "bash";
+          let interpreterArgs: string[] = [];
+          const trimmedCommand = params.command.trim();
+          if (trimmedCommand.startsWith("#!/")) {
+            const shebangMatch = trimmedCommand.match(/^#!(.+)$/m);
+            if (shebangMatch) {
+              // Extract interpreter and arguments from shebang
+              // Handle: /usr/bin/python3, /usr/bin/env python3, /usr/bin/env python3 -u
+              const shebang = shebangMatch[1].trim();
+              const envMatch = shebang.match(/^env\s+(.+)$/);
+              if (envMatch) {
+                // /usr/bin/env python3 [args] -> parse "python3 [args]"
+                const afterEnv = envMatch[1].trim();
+                // Split by whitespace to separate command from args
+                const parts = afterEnv.split(/\s+/);
+                interpreter = parts[0];
+                interpreterArgs = parts.slice(1);
+              } else {
+                // /usr/bin/python3 [args] -> parse "[/usr/bin/python3] [args]"
+                const parts = shebang.split(/\s+/);
+                interpreter = parts[0];
+                interpreterArgs = parts.slice(1);
+              }
+            }
+          } else if (/^(import\s|from\s+\w+\s+import|def\s|class\s)/m.test(trimmedCommand)) {
+            // Auto-detect python via PATH resolution, not hardcoded paths
+            interpreter = "python3";
+            interpreterArgs = [];
+          }
+
+          // Build command with proper shell escaping
+          // interpreterArgs are kept separate and shell-quoted
+          const buildCommand = (scriptPath: string): string => {
+            const escapedArgs = interpreterArgs.map((arg) => `"${arg.replace(/"/g, '\\"')}"`);
+            return `"${interpreter}" ${escapedArgs.join(" ")} "${scriptPath}"`.trim();
+          };
+
+          // For sandbox, use workspace root so the temp file is accessible in the container
+          const scriptFileName = `openclaw-script-${crypto.randomUUID()}`;
+
+          if (sandbox) {
+            // Always write to workspace root for sandbox - this is the only guaranteed
+            // mounted location that maps consistently between host and container
+            tempScriptFile = path.join(sandbox.workspaceDir, scriptFileName);
+            fs.writeFileSync(tempScriptFile, params.command, { mode: 0o700 });
+
+            // In container, the file is at the resolved container workdir root
+            // Use the resolved containerWorkdir (not sandbox.containerWorkdir) to ensure
+            // the path matches what the sandbox actually sees
+            const resolvedContainerWorkdir = containerWorkdir ?? sandbox.containerWorkdir;
+            const containerTempFile = path.posix.join(resolvedContainerWorkdir, scriptFileName);
+            command = buildCommand(containerTempFile);
+          } else {
+            // For gateway, use system temp directory
+            tempScriptFile = path.join(os.tmpdir(), scriptFileName);
+            fs.writeFileSync(tempScriptFile, params.command, { mode: 0o700 });
+            command = buildCommand(tempScriptFile);
+          }
+
+          warnings.push(
+            `Note: Multi-line script detected and written to temp file. ${scriptDetection.reason}`,
+          );
+        }
+      }
+
       if (host === "node") {
         const approvals = resolveExecApprovals(agentId, { security, ask });
         const hostSecurity = minSecurity(security, approvals.agent.security);
@@ -1038,7 +1184,9 @@ export function createExecTool(
             "exec host=node requires a node that supports system.run (companion app or node host).",
           );
         }
-        const argv = buildNodeShellCommand(params.command, nodeInfo?.platform);
+        // Use 'command' (not 'params.command') for consistency. For host=node with scripts,
+        // we would have already thrown an error, so 'command' equals 'params.command' here.
+        const argv = buildNodeShellCommand(command, nodeInfo?.platform);
 
         const nodeEnv = params.env ? { ...params.env } : undefined;
 
@@ -1046,7 +1194,7 @@ export function createExecTool(
           applyPathPrepend(nodeEnv, defaultPathPrepend, { requireExisting: true });
         }
         const baseAllowlistEval = evaluateShellAllowlist({
-          command: params.command,
+          command,
           allowlist: [],
           safeBins: new Set(),
           cwd: workdir,
@@ -1074,7 +1222,7 @@ export function createExecTool(
               });
               // Allowlist-only precheck; safe bins are node-local and may diverge.
               const allowlistEval = evaluateShellAllowlist({
-                command: params.command,
+                command,
                 allowlist: resolved.allowlist,
                 safeBins: new Set(),
                 cwd: workdir,
@@ -1094,7 +1242,7 @@ export function createExecTool(
           analysisOk,
           allowlistSatisfied,
         });
-        const commandText = params.command;
+        const commandText = command;
         const invokeTimeoutMs = Math.max(
           10_000,
           (typeof params.timeout === "number" ? params.timeout : defaultTimeoutSec) * 1000 + 5_000,
@@ -1109,7 +1257,7 @@ export function createExecTool(
             command: "system.run",
             params: {
               command: argv,
-              rawCommand: params.command,
+              rawCommand: command,
               cwd: workdir,
               env: nodeEnv,
               timeoutMs: typeof params.timeout === "number" ? params.timeout * 1000 : undefined,
@@ -1186,6 +1334,14 @@ export function createExecTool(
             }
 
             if (deniedReason) {
+              // Clean up temp file on early exit
+              if (tempScriptFile) {
+                try {
+                  fs.unlinkSync(tempScriptFile);
+                } catch {
+                  // Ignore cleanup errors
+                }
+              }
               emitExecSystemEvent(
                 `Exec denied (node=${nodeId} id=${approvalId}, ${deniedReason}): ${commandText}`,
                 { sessionKey: notifySessionKey, contextKey },
@@ -1215,6 +1371,14 @@ export function createExecTool(
                 { sessionKey: notifySessionKey, contextKey },
               );
             } finally {
+              // Clean up temp file after execution completes
+              if (tempScriptFile) {
+                try {
+                  fs.unlinkSync(tempScriptFile);
+                } catch {
+                  // Ignore cleanup errors
+                }
+              }
               if (runningTimer) {
                 clearTimeout(runningTimer);
               }
@@ -1284,7 +1448,7 @@ export function createExecTool(
           throw new Error("exec denied: host=gateway security=deny");
         }
         const allowlistEval = evaluateShellAllowlist({
-          command: params.command,
+          command,
           allowlist: approvals.allowlist,
           safeBins,
           cwd: workdir,
@@ -1309,7 +1473,7 @@ export function createExecTool(
           const contextKey = `exec:${approvalId}`;
           const resolvedPath = allowlistEval.segments[0]?.resolution?.resolvedPath;
           const noticeSeconds = Math.max(1, Math.round(approvalRunningNoticeMs / 1000));
-          const commandText = params.command;
+          const commandText = command;
           const effectiveTimeout =
             typeof params.timeout === "number" ? params.timeout : defaultTimeoutSec;
           const warningText = warnings.length ? `${warnings.join("\n")}\n\n` : "";
@@ -1386,6 +1550,14 @@ export function createExecTool(
             }
 
             if (deniedReason) {
+              // Clean up temp file on early exit
+              if (tempScriptFile) {
+                try {
+                  fs.unlinkSync(tempScriptFile);
+                } catch {
+                  // Ignore cleanup errors
+                }
+              }
               emitExecSystemEvent(
                 `Exec denied (gateway id=${approvalId}, ${deniedReason}): ${commandText}`,
                 { sessionKey: notifySessionKey, contextKey },
@@ -1428,6 +1600,7 @@ export function createExecTool(
                 timeoutSec: effectiveTimeout,
               });
             } catch {
+              cleanupTempScriptFile();
               emitExecSystemEvent(
                 `Exec denied (gateway id=${approvalId}, spawn-failed): ${commandText}`,
                 { sessionKey: notifySessionKey, contextKey },
@@ -1446,19 +1619,20 @@ export function createExecTool(
                 );
               }, approvalRunningNoticeMs);
             }
-
-            const outcome = await run.promise;
-            if (runningTimer) {
-              clearTimeout(runningTimer);
+            try {
+              const outcome = await run.promise;
+              const output = normalizeNotifyOutput(
+                tail(outcome.aggregated || "", DEFAULT_NOTIFY_TAIL_CHARS),
+              );
+              const exitLabel = outcome.timedOut ? "timeout" : `code ${outcome.exitCode ?? "?"}`;
+              const summary = output
+                ? `Exec finished (gateway id=${approvalId}, session=${run.session.id}, ${exitLabel})\n${output}`
+                : `Exec finished (gateway id=${approvalId}, session=${run.session.id}, ${exitLabel})`;
+              emitExecSystemEvent(summary, { sessionKey: notifySessionKey, contextKey });
+            } finally {
+              cleanupTempScriptFile();
+              if (runningTimer) clearTimeout(runningTimer);
             }
-            const output = normalizeNotifyOutput(
-              tail(outcome.aggregated || "", DEFAULT_NOTIFY_TAIL_CHARS),
-            );
-            const exitLabel = outcome.timedOut ? "timeout" : `code ${outcome.exitCode ?? "?"}`;
-            const summary = output
-              ? `Exec finished (gateway id=${approvalId}, session=${run.session.id}, ${exitLabel})\n${output}`
-              : `Exec finished (gateway id=${approvalId}, session=${run.session.id}, ${exitLabel})`;
-            emitExecSystemEvent(summary, { sessionKey: notifySessionKey, contextKey });
           })();
 
           return {
@@ -1476,13 +1650,14 @@ export function createExecTool(
               approvalSlug,
               expiresAtMs,
               host: "gateway",
-              command: params.command,
+              command,
               cwd: workdir,
             },
           };
         }
 
         if (hostSecurity === "allowlist" && (!analysisOk || !allowlistSatisfied)) {
+          cleanupTempScriptFile();
           throw new Error("exec denied: allowlist miss");
         }
 
@@ -1497,7 +1672,7 @@ export function createExecTool(
               approvals.file,
               agentId,
               match,
-              params.command,
+              command,
               allowlistEval.segments[0]?.resolution?.resolvedPath,
             );
           }
@@ -1508,22 +1683,28 @@ export function createExecTool(
         typeof params.timeout === "number" ? params.timeout : defaultTimeoutSec;
       const getWarningText = () => (warnings.length ? `${warnings.join("\n")}\n\n` : "");
       const usePty = params.pty === true && !sandbox;
-      const run = await runExecProcess({
-        command: params.command,
-        workdir,
-        env,
-        sandbox,
-        containerWorkdir,
-        usePty,
-        warnings,
-        maxOutput,
-        pendingMaxOutput,
-        notifyOnExit,
-        scopeKey: defaults?.scopeKey,
-        sessionKey: notifySessionKey,
-        timeoutSec: effectiveTimeout,
-        onUpdate,
-      });
+      let run: ExecProcessHandle;
+      try {
+        run = await runExecProcess({
+          command,
+          workdir,
+          env,
+          sandbox,
+          containerWorkdir,
+          usePty,
+          warnings,
+          maxOutput,
+          pendingMaxOutput,
+          notifyOnExit,
+          scopeKey: defaults?.scopeKey,
+          sessionKey: notifySessionKey,
+          timeoutSec: effectiveTimeout,
+          onUpdate,
+        });
+      } catch (err) {
+        cleanupTempScriptFile();
+        throw err;
+      }
 
       let yielded = false;
       let yieldTimer: NodeJS.Timeout | null = null;
@@ -1592,6 +1773,7 @@ export function createExecTool(
 
         run.promise
           .then((outcome) => {
+            cleanupTempScriptFile();
             if (yieldTimer) {
               clearTimeout(yieldTimer);
             }
@@ -1619,6 +1801,7 @@ export function createExecTool(
             });
           })
           .catch((err) => {
+            cleanupTempScriptFile();
             if (yieldTimer) {
               clearTimeout(yieldTimer);
             }
