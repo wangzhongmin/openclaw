@@ -190,6 +190,7 @@ export async function dispatchReplyFromConfig(params: {
           channelId,
           accountId: ctx.AccountId,
           conversationId,
+          sessionKey: ctx.SessionKey,
         },
       )
       .catch((err) => {
@@ -291,7 +292,6 @@ export async function dispatchReplyFromConfig(params: {
     // TTS audio separately from the accumulated block content.
     let accumulatedBlockText = "";
     let blockCount = 0;
-
     const shouldSendToolSummaries = ctx.ChatType !== "group" && ctx.CommandSource !== "native";
 
     const replyResult = await (params.replyResolver ?? getReplyFromConfig)(
